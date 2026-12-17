@@ -92,23 +92,26 @@ spec:
     "spark.local.dir": "/data/spark-1/executor"
     "spark.executor.memoryOverheadFactor": "0.25"
 
-    "spark.executor.instances": "16"
+    "spark.executor.instances": "12"
     # CPU: each lookup costs about as much CPU in Spark (HTTP client, JSON parsing, building the row,
     # Parquet) as in the sidecar (~0.6 ms each, measured on test), so the pod's cores are split evenly.
     # With the split copied from spark-taxonomy (Spark 4, sidecar 12) Spark was throttled 100% of the
     # time at ~6,600 lookups/s per pod while the sidecar used a third of its cores.
     # spark.executor.cores is the number of concurrent lookups (each task makes one request at a time).
-    # Pod CPU: Spark 16 + sidecar 16 = 32.
+    # Pod CPU: Spark 16 + sidecar 16 = 32. Only 13 of 16 such pods were scheduled on the first prod run
+    # (~328k lookups/s); 12 executors avoids pods left pending.
     # Memory: the spark container's limit is spark.executor.memory + spark.executor.memoryOverhead
-    # (16G + 6g = 22Gi); the sidecar has its own 20Gi. On the first test run a 25% overhead (8G + 2G)
+    # (16G + 10g = 26Gi); the sidecar has its own 20Gi. On the first test run a 25% overhead (8G + 2G)
     # was OOMKilled while shuffling for the distinct: off-heap (Netty, Parquet) needs more than that
-    # with 12 concurrent tasks. executor.config.resources below is kept at the pod total (42Gi).
+    # with 12 concurrent tasks. The first prod run, at 6g for 24 tasks, lost an executor to an OOMKill
+    # in the final write, so allow ~0.4g off-heap per task. executor.config.resources below is kept at
+    # the pod total (46Gi).
     "spark.executor.cores": "24"
     "spark.task.cpus": "1"
     "spark.kubernetes.executor.request.cores": "16"
     "spark.kubernetes.executor.limit.cores": "16"
     "spark.executor.memory": "16G"
-    "spark.executor.memoryOverhead": "6g"
+    "spark.executor.memoryOverhead": "10g"
     "spark.dynamicAllocation.enabled": "false"
     "spark.speculation": "false"
     "spark.task.maxFailures": "4"
@@ -268,15 +271,15 @@ spec:
               readOnly: true
           - name: geocode-tmp
             emptyDir: {}
-    replicas: 16
+    replicas: 12
     config:
       resources:
         cpu:
           min: "16"
           max: "16"
         memory:
-          # Pod total: Spark executor (22Gi) + geocode-ws sidecar (20Gi)
-          limit: "42Gi"
+          # Pod total: Spark executor (26Gi) + geocode-ws sidecar (20Gi)
+          limit: "46Gi"
       logging:
         enableVectorAgent: true
         containers:

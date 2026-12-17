@@ -99,9 +99,9 @@ curl 'http://localhost:8080/geocode/reverse?lat=50&lng=0'
 - **Start-up:** loading the shapefiles takes a few minutes. The first task on each executor waits (up to
   `--service-timeout-minutes`, default 20) until a real lookup at (0, 0) succeeds.
 - **Database:** with the default layers, PostGIS is used only at start-up. The `PG_*` layers query it on every
-  request, so do not use them here. The connection pool is reduced to 1–4 per sidecar.
+  request, so do not use them here. The connection pool is reduced to 1 per sidecar.
 - **Sizing:** the sidecar gets 20Gi, and the JVM takes 80% of that (16 GB heap) because the GADM layer needs it.
-  The Spark container's own limit is `spark.executor.memory` + `spark.executor.memoryOverhead` (test: 8G + 4g).
+  The Spark container's own limit is `spark.executor.memory` + `spark.executor.memoryOverhead` (test: 8G + 4g, prod: 16G + 10g).
   The default 25% overhead was OOMKilled while shuffling for the distinct, so the overhead is set explicitly.
   CPU is split evenly between Spark and the sidecar (test: 6 + 6, prod: 16 + 16). geocode-ws answers in ~0.4 ms, and each
   lookup costs about as much CPU on the Spark side (HTTP client, JSON, Parquet) as in the sidecar (~0.6 ms).
