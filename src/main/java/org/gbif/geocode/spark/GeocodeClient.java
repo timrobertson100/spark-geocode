@@ -2,39 +2,57 @@ package org.gbif.geocode.spark;
 
 import java.io.IOException;
 import java.math.BigDecimal;
-import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.io.entity.EntityUtils;
+import org.apache.hc.core5.util.Timeout;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Calls the geocode-ws sidecar ({@code GET /geocode/reverse}). One per executor JVM: the HTTP
- * client is thread safe and shared by all tasks.
+ * Calls the geocode-ws sidecar ({@code GET /geocode/reverse}). One per executor JVM, shared by all
+ * tasks.
+ *
+ * <p>Each lookup is a blocking call on a pooled keep-alive connection, so a task thread does its
+ * own I/O with no hand-off to another thread. The JDK's {@code java.net.http.HttpClient} used
+ * before routes every request of a client through one selector thread and its asynchronous
+ * machinery, which cost the Spark container more CPU per lookup than the sidecar spent answering
+ * it.
  */
 final class GeocodeClient {
   private static final Logger LOG = LoggerFactory.getLogger(GeocodeClient.class);
 
   static final String REVERSE_PATH = "/geocode/reverse";
 
+  /** More than the concurrent tasks of any executor: one connection each, kept alive. */
+  private static final int MAX_CONNECTIONS = 256;
+
+  private static final RequestConfig READY_CHECK =
+      RequestConfig.custom().setResponseTimeout(Timeout.ofSeconds(10)).build();
+
   private static GeocodeClient instance;
 
   private final String baseUrl;
   private final List<String> layers;
   private final int retries;
-  private final HttpClient http;
+  private final CloseableHttpClient http;
 
   /** Result of one lookup: the body when status is 200, otherwise a description of the failure. */
   static final class Response {
     final int status;
-    final String body;
+    final byte[] body;
 
-    Response(int status, String body) {
+    Response(int status, byte[] body) {
       this.status = status;
       this.body = body;
     }
@@ -42,16 +60,39 @@ final class GeocodeClient {
     boolean ok() {
       return status == 200;
     }
+
+    /** The body as text, for error messages. */
+    String text() {
+      return body == null ? "" : new String(body, StandardCharsets.UTF_8);
+    }
   }
 
   GeocodeClient(String baseUrl, List<String> layers, int retries) {
     this.baseUrl = baseUrl;
     this.layers = layers;
     this.retries = retries;
+    PoolingHttpClientConnectionManager connections =
+        PoolingHttpClientConnectionManagerBuilder.create()
+            .setMaxConnTotal(MAX_CONNECTIONS)
+            .setMaxConnPerRoute(MAX_CONNECTIONS)
+            .setDefaultConnectionConfig(
+                ConnectionConfig.custom()
+                    .setConnectTimeout(Timeout.ofSeconds(10))
+                    .setSocketTimeout(Timeout.ofSeconds(60))
+                    .build())
+            .build();
+    // Only what a localhost JSON GET needs: retries are done here, and compressing a response that
+    // never leaves the pod would only cost CPU on both sides.
     this.http =
-        HttpClient.newBuilder()
-            .version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(Duration.ofSeconds(10))
+        HttpClients.custom()
+            .setConnectionManager(connections)
+            .setDefaultRequestConfig(
+                RequestConfig.custom().setResponseTimeout(Timeout.ofSeconds(60)).build())
+            .disableAutomaticRetries()
+            .disableRedirectHandling()
+            .disableCookieManagement()
+            .disableAuthCaching()
+            .disableContentCompression()
             .build();
   }
 
@@ -71,20 +112,17 @@ final class GeocodeClient {
   /** Waits until a real lookup (0, 0) with the job's layers succeeds. */
   void awaitReady(Duration timeout) throws InterruptedException {
     long deadline = System.nanoTime() + timeout.toNanos();
-    HttpRequest req =
-        HttpRequest.newBuilder(URI.create(uri(baseUrl, 0d, 0d, layers)))
-            .timeout(Duration.ofSeconds(10))
-            .GET()
-            .build();
     String last = "no attempt";
     while (System.nanoTime() < deadline) {
       try {
-        HttpResponse<String> r = http.send(req, HttpResponse.BodyHandlers.ofString());
-        if (r.statusCode() == 200) {
+        HttpGet req = new HttpGet(uri(baseUrl, 0d, 0d, layers));
+        req.setConfig(READY_CHECK);
+        Response r = send(req);
+        if (r.ok()) {
           LOG.info("Geocode service ready at {}", baseUrl);
           return;
         }
-        last = "HTTP " + r.statusCode() + ": " + r.body();
+        last = "HTTP " + r.status + ": " + r.text();
       } catch (IOException e) {
         last = e.toString();
       }
@@ -100,12 +138,7 @@ final class GeocodeClient {
    * partial result. A 4xx, or a 5xx that persists, is returned for the caller to record.
    */
   Response reverse(double lat, double lng) throws IOException, InterruptedException {
-    HttpRequest req =
-        HttpRequest.newBuilder(URI.create(uri(baseUrl, lat, lng, layers)))
-            .timeout(Duration.ofSeconds(60))
-            .header("Accept", "application/json")
-            .GET()
-            .build();
+    String uri = uri(baseUrl, lat, lng, layers);
     IOException lastError = null;
     Response lastResponse = null;
     for (int attempt = 0; attempt <= retries; attempt++) {
@@ -113,10 +146,11 @@ final class GeocodeClient {
         Thread.sleep(Math.min(30_000L, 500L << Math.min(attempt, 6)));
       }
       try {
-        HttpResponse<String> r = http.send(req, HttpResponse.BodyHandlers.ofString());
-        lastResponse = new Response(r.statusCode(), r.body());
+        HttpGet req = new HttpGet(uri);
+        req.addHeader("Accept", "application/json");
+        lastResponse = send(req);
         lastError = null;
-        if (r.statusCode() < 500 && r.statusCode() != 429) {
+        if (lastResponse.status < 500 && lastResponse.status != 429) {
           return lastResponse;
         }
       } catch (IOException e) {
@@ -128,6 +162,17 @@ final class GeocodeClient {
           "Geocode service unreachable after " + (retries + 1) + " attempts", lastError);
     }
     return lastResponse;
+  }
+
+  /** Sends a request and reads the whole body; the connection goes back to the pool. */
+  private Response send(HttpGet req) throws IOException {
+    return http.execute(
+        req,
+        res -> {
+          HttpEntity entity = res.getEntity();
+          return new Response(
+              res.getCode(), entity == null ? null : EntityUtils.toByteArray(entity));
+        });
   }
 
   /** The reverse geocode URL. Coordinates are written in plain notation (never 1.0E-5). */

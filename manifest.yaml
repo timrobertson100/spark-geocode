@@ -17,6 +17,8 @@ spec:
   deps:
     packages:
       - org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.6.1
+      # Keep in sync with httpclient5.version in pom.xml
+      - org.apache.httpcomponents.client5:httpclient5:5.3.1
   vectorAggregatorConfigMapName: gbif-vector-aggregator-discovery
   s3connection:
     inline:
@@ -39,7 +41,7 @@ spec:
     - "--geocoder-version"
     - "geocode-2.0.7-x"
     - "--partitions"
-    - "200"
+    - "2000"
     # Trial run: uncomment to geocode only a sample
     #- "--limit"
     #- "10000"
@@ -96,21 +98,26 @@ spec:
     "spark.executor.memoryOverheadFactor": "0.25"
 
     "spark.executor.instances": "8"
-    # CPU: each lookup costs about as much CPU in Spark (HTTP client, JSON parsing, building the row,
-    # Parquet) as in the sidecar (~0.6 ms each, measured on test), so the pod's cores are split evenly.
+    # CPU: split by the CPU each lookup costs on each side, measured with cgroup cpu.stat on test.
+    # With the JDK HttpClient both sides cost ~0.5 ms per lookup and the split was even (6 + 6). With
+    # Apache HttpClient 5 and Jackson parsing bytes the Spark side fell to ~0.39 ms while the sidecar
+    # needs ~0.53 ms: at 6 + 6 the sidecar was throttled 99% of the time and Spark used 4.8 cores at
+    # ~11,400 lookups/s per pod. Hence Spark 5 + sidecar 7, the same 12 cores per pod (~13,000 lookups/s).
+    # The sidecar was measured with geocode-ws 2.0.8-perf, a build since dropped; 2.0.7-x spends ~20%
+    # longer per lookup on test, so re-measure (see README) if the sidecar is throttled.
     # With the split copied from spark-taxonomy (Spark 4, sidecar 12) Spark was throttled 100% of the
     # time at ~6,600 lookups/s per pod while the sidecar used a third of its cores.
     # spark.executor.cores is the number of concurrent lookups (each task makes one request at a time).
-    # Pod CPU: Spark 6 + sidecar 6 = 12. At 8 + 8, each pod did ~10,900 lookups/s with both containers
+    # Pod CPU: Spark 5 + sidecar 7 = 12. At 8 + 8, each pod did ~10,900 lookups/s with both containers
     # ~85% busy, but only 4 of 8 executors fitted on test; smaller pods let more of them be scheduled.
     # Memory: the spark container's limit is spark.executor.memory + spark.executor.memoryOverhead
-    # (8G + 4g = 12Gi); the sidecar has its own 20Gi. On the first test run a 25% overhead (8G + 2G)
+    # (8G + 4g = 12Gi); the sidecar has its own 12Gi. On the first test run a 25% overhead (8G + 2G)
     # was OOMKilled while shuffling for the distinct: off-heap (Netty, Parquet) needs more than that
-    # with 12 concurrent tasks. executor.config.resources below is kept at the pod total (32Gi).
+    # with 12 concurrent tasks. executor.config.resources below is kept at the pod total (24Gi).
     "spark.executor.cores": "12"
     "spark.task.cpus": "1"
-    "spark.kubernetes.executor.request.cores": "6"
-    "spark.kubernetes.executor.limit.cores": "6"
+    "spark.kubernetes.executor.request.cores": "5"
+    "spark.kubernetes.executor.limit.cores": "5"
     "spark.executor.memory": "8G"
     "spark.executor.memoryOverhead": "4g"
     "spark.dynamicAllocation.enabled": "false"
@@ -244,16 +251,19 @@ spec:
                 value: "1"
               - name: GEOCODE_DB_POOL_MIN
                 value: "1"
-              # Heap follows the container limit: 80% of 20Gi = 16Gi, which GADM needs
+              # Heap follows the container limit: 80% of 12Gi = 9.6Gi. The live heap after GC of 2.0.7-x is
+              # ~4.5 GiB (on test with 400,000 random lookups, and in production executors under load). In
+              # production at 12Gi the JVM used up to 9.7 GiB, ~2.3 GiB below the limit. In a 10Gi container
+              # it ran, but right at the limit.
               - name: JAVA_OPTS
                 value: "-XX:MaxRAMPercentage=80 -XX:+ExitOnOutOfMemoryError"
             resources:
               requests:
-                cpu: "6"
-                memory: 20Gi
+                cpu: "7"
+                memory: 12Gi
               limits:
-                cpu: "6"
-                memory: 20Gi
+                cpu: "7"
+                memory: 12Gi
             volumeMounts:
               - name: geocode-layers
                 mountPath: /data/layers
@@ -276,11 +286,11 @@ spec:
     config:
       resources:
         cpu:
-          min: "6"
-          max: "6"
+          min: "5"
+          max: "5"
         memory:
-          # Pod total: Spark executor (12Gi) + geocode-ws sidecar (20Gi)
-          limit: "32Gi"
+          # Pod total: Spark executor (12Gi) + geocode-ws sidecar (12Gi)
+          limit: "24Gi"
       logging:
         enableVectorAgent: true
         containers:

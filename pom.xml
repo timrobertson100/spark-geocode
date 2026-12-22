@@ -25,6 +25,7 @@
     <maven-surefire-plugin.version>3.2.5</maven-surefire-plugin.version>
     <!-- Spark 3.5.1 ships Jackson 2.15.2; it is used from the cluster classpath -->
     <jackson.version>2.15.2</jackson.version>
+    <httpclient5.version>5.3.1</httpclient5.version>
   </properties>
 
   <dependencies>
@@ -50,6 +51,15 @@
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
       <version>${jackson.version}</version>
+      <scope>provided</scope>
+    </dependency>
+
+    <!-- Not in the image: resolved by Spark at submit time (deps.packages in the manifests), like Iceberg.
+         Keep the version in sync with the manifests. -->
+    <dependency>
+      <groupId>org.apache.httpcomponents.client5</groupId>
+      <artifactId>httpclient5</artifactId>
+      <version>${httpclient5.version}</version>
       <scope>provided</scope>
     </dependency>
 

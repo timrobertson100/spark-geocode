@@ -100,13 +100,16 @@ curl 'http://localhost:8080/geocode/reverse?lat=50&lng=0'
   `--service-timeout-minutes`, default 20) until a real lookup at (0, 0) succeeds.
 - **Database:** with the default layers, PostGIS is used only at start-up. The `PG_*` layers query it on every
   request, so do not use them here. The connection pool is reduced to 1 per sidecar.
-- **Sizing:** the sidecar gets 20Gi, and the JVM takes 80% of that (16 GB heap) because the GADM layer needs it.
+- **Sizing:** the sidecar gets 12Gi, and the JVM takes 80% of that (9.6 GB heap). The live heap of 2.0.7-x after
+  GC is ~4.5 GiB; in production at 12Gi the JVM used up to 9.7 GiB, ~2.3 GiB below the limit.
   The Spark container's own limit is `spark.executor.memory` + `spark.executor.memoryOverhead` (test: 8G + 4g, prod: 16G + 10g).
   The default 25% overhead was OOMKilled while shuffling for the distinct, so the overhead is set explicitly.
-  CPU is split evenly between Spark and the sidecar (test: 6 + 6, prod: 16 + 16). geocode-ws answers in ~0.4 ms, and each
-  lookup costs about as much CPU on the Spark side (HTTP client, JSON, Parquet) as in the sidecar (~0.6 ms).
-  With taxonomy's split (Spark 4, sidecar 12), Spark was throttled the whole time at ~6,600 lookups/s per pod
-  while the sidecar used a third of its cores. `spark.executor.cores` is the number of concurrent lookups.
+  CPU is split by what each lookup costs on each side, measured with cgroup `cpu.stat`: ~0.39 ms in Spark (Apache
+  HttpClient 5, Jackson parsing bytes, building the row, Parquet) and ~0.53 ms in geocode-ws (measured with a
+  2.0.8 build; 2.0.7-x was ~20% slower per lookup on test, and the same speed in production). Hence
+  test: Spark 5 + sidecar 7, prod: 13 + 19. On test that gave ~13,000 lookups/s per pod, with both containers near
+  their limits. Re-measure if either side changes: if one container is throttled and the other is not, move cores.
+  `spark.executor.cores` is the number of concurrent lookups.
 - **Failures:** connection errors and 5xx/429 responses are retried (`--request-retries`). If they persist, the
   task fails, so nothing partial is committed. Executor pods are not restarted, so if a sidecar dies, its
   executor's tasks fail and Spark retries them elsewhere (`spark.task.maxFailures=4`). A 4xx, or a 5xx that
@@ -143,5 +146,5 @@ one behind `api.gbif.org/v1/geocode`, name them `EEZ`, `IHO` and `LME`. The flat
 | `--service-url` | `http://localhost:8080` |
 | `--service-timeout-minutes` | 20 |
 | `--request-retries` | 5 |
-| `--partitions` | 200 |
+| `--partitions` | 200. The manifests use more (test 2,000, production 3,000): about ten tasks per slot, so the last round of tasks, while cores sit idle, is short |
 | `--limit` | none |

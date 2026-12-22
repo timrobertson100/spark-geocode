@@ -58,17 +58,18 @@ final class GeocodeRunner {
     JsonNode json = null;
     String error = null;
     if (r.ok()) {
+      // Parsed straight from the bytes: the body is only decoded to a String for an error message
       try {
-        json = MAPPER.readTree(r.body);
-        if (!json.isArray()) {
+        json = r.body == null ? null : MAPPER.readTree(r.body);
+        if (json == null || !json.isArray()) {
           json = null;
-          error = "Unexpected response: " + truncate(r.body);
+          error = "Unexpected response: " + truncate(r.text());
         }
       } catch (IOException e) {
-        error = "Unparseable response: " + truncate(r.body);
+        error = "Unparseable response: " + truncate(r.text());
       }
     } else {
-      error = "HTTP " + r.status + ": " + truncate(r.body);
+      error = "HTTP " + r.status + ": " + truncate(r.text());
     }
     return GeocodeResult.toRow(
         key, verbatim, lat, lng, json, error, cfg.geocoderVersion, cfg.runTs);
